@@ -12,7 +12,7 @@ permissions:
 env:
   BUILD_DIR: dist   # use "build" if Create React App
   AWS_REGION: ap-south-2
-  ROLE_ARN: arn:aws:iam::867517434601:role/github-torque-deploy
+  ROLE_ARN: arn:aws:iam::867517434601:role/GithubOidcRole
   BUCKET: flexip2p-build
 
 jobs:
