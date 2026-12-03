@@ -1,4 +1,4 @@
-name: Build torque-dashboard and push to S3
+name: Build torque-dashboard, push to S3 and deploy to EC2
 
 on:
   push:
@@ -10,12 +10,16 @@ permissions:
   contents: read
 
 env:
-  BUILD_DIR: dist        # use "build" if Create React App
+  BUILD_DIR: dist                       # use "build" if Create React App
   BUCKET: flexip2p-build
   BUILD_ID: ${{ github.run_number }}
+  AWS_REGION: ap-south-2
+  ROLE_ARN: arn:aws:iam::867517434601:role/GithubOidcRole
+  INSTANCE_ID: i-0935d48b4bca28bdb
+  TARGET_DIR: 'C:\inetpub\torque-dashboard'   # change to your real site folder
 
 jobs:
-  build-and-upload:
+  build-and-deploy:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -39,47 +43,88 @@ jobs:
           cd ..
           unzip -l ${{ env.BUILD_ID }}.zip | head -20
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::867517434601:role/GithubOidcRole
-          aws-region: ap-south-2
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
 
+      - name: Show repo and account IDs
+        run: |
+          echo "Repository:     ${{ github.repository }}"
+          echo "Repository ID:  ${{ github.repository_id }}"
+          echo "Owner ID:       ${{ github.repository_owner_id }}"
+          echo "OIDC sub:       repo:${{ github.repository_owner }}@${{ github.repository_owner_id }}/${{ github.event.repository.name }}@${{ github.repository_id }}:ref:${{ github.ref }}"
+          echo "AWS account ID: $(aws sts get-caller-identity --query Account --output text)"
 
-
+      - name: Upload to S3
+        run: aws s3 cp ${{ env.BUILD_ID }}.zip s3://${{ env.BUCKET }}/${{ env.BUILD_ID }}.zip
 
       - name: Deploy to EC2 via SSM
-        env:
-          INSTANCE_ID: i-0935d48b4bca28bdb
-          TARGET_DIR: C:/torque-dashboard
         run: |
-          cat > params.json <<'EOF'
-          {"commands": [
-            "New-Item -ItemType Directory -Force C:\\deploy | Out-Null",
-            "Copy-S3Object -BucketName ${{ env.BUCKET }} -Key ${{ env.BUILD_ID }}.zip -LocalFile C:\\deploy\\${{ env.BUILD_ID }}.zip -Region ap-south-2",
-            "Remove-Item C:\\deploy\\extract -Recurse -Force -ErrorAction SilentlyContinue",
-            "Expand-Archive C:\\deploy\\${{ env.BUILD_ID }}.zip -DestinationPath C:\\deploy\\extract -Force",
-            "New-Item -ItemType Directory -Force '${{ env.TARGET_DIR }}' | Out-Null",
-            "robocopy C:\\deploy\\extract '${{ env.TARGET_DIR }}' /MIR /NFL /NDL /NJH /NJS",
-            "if ($LASTEXITCODE -ge 8) { throw 'robocopy failed' }",
-            "Remove-S3Object -BucketName ${{ env.BUCKET }} -Key ${{ env.BUILD_ID }}.zip -Force -Region ap-south-2",
-            "Remove-Item C:\\deploy\\${{ env.BUILD_ID }}.zip -Force",
-            "exit 0"
-          ]}
-          EOF
+          # variables for the PowerShell script
+          {
+            echo "\$Bucket  = '${BUCKET}'"
+            echo "\$BuildId = '${BUILD_ID}'"
+            echo "\$Target  = '${TARGET_DIR}'"
+          } > deploy.ps1
+
+          cat >> deploy.ps1 <<'PS'
+          $ErrorActionPreference = 'Stop'
+          $zip     = "C:\deploy\$BuildId.zip"
+          $extract = 'C:\deploy\extract'
+          $hasCli  = [bool](Get-Command aws -ErrorAction SilentlyContinue)
+
+          New-Item -ItemType Directory -Force C:\deploy | Out-Null
+
+          # 1. download
+          if ($hasCli) {
+            aws s3 cp "s3://$Bucket/$BuildId.zip" $zip --region ap-south-2 --only-show-errors
+            if ($LASTEXITCODE -ne 0) { throw 'aws s3 cp failed' }
+          } else {
+            Copy-S3Object -BucketName $Bucket -Key "$BuildId.zip" -LocalFile $zip -Region ap-south-2
+          }
+          if (-not (Test-Path $zip)) { throw "zip not downloaded: $zip" }
+          Write-Output ("Downloaded bytes: " + (Get-Item $zip).Length)
+
+          # 2. extract
+          Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive $zip -DestinationPath $extract -Force
+          $count = (Get-ChildItem $extract -Recurse -File).Count
+          Write-Output "Extracted files: $count"
+          if ($count -eq 0) { throw 'zip is empty' }
+
+          # 3. copy into target folder
+          New-Item -ItemType Directory -Force $Target | Out-Null
+          robocopy $extract $Target /MIR /NFL /NDL /NJH /NJS
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed, code $LASTEXITCODE" }
+          if (-not (Test-Path (Join-Path $Target 'index.html'))) { throw 'index.html not found in target' }
+          Write-Output ("Files in target: " + (Get-ChildItem $Target -Recurse -File).Count)
+
+          # 4. cleanup, only reached if everything above worked
+          if ($hasCli) {
+            aws s3 rm "s3://$Bucket/$BuildId.zip" --region ap-south-2 --only-show-errors
+          } else {
+            Remove-S3Object -BucketName $Bucket -Key "$BuildId.zip" -Force -Region ap-south-2
+          }
+          Remove-Item $zip -Force
+          Write-Output 'Deploy OK'
+          exit 0
+          PS
+
+          jq -Rs '{commands: split("\n")}' deploy.ps1 > params.json
 
           CMD_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunPowerShellScript" \
-            --comment "torque-dashboard build ${{ env.BUILD_ID }}" \
+            --comment "torque-dashboard build ${BUILD_ID}" \
             --parameters file://params.json \
             --query "Command.CommandId" --output text)
 
           aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
+
           aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
             --query "{Status:Status,Out:StandardOutputContent,Err:StandardErrorContent}" --output json
 
           STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query Status --output text)
           [ "$STATUS" = "Success" ] || exit 1
-
-      - name: Upload to S3
-        run: aws s3 cp ${{ env.BUILD_ID }}.zip s3://${{ env.BUCKET }}/torque-dashboard/${{ env.BUILD_ID }}.zip
