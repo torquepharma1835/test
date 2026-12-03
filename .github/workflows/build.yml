@@ -12,6 +12,7 @@ permissions:
 env:
   BUILD_DIR: dist        # use "build" if Create React App
   BUCKET: flexip2p-build
+  BUILD_ID: ${{ github.run_number }}
 
 jobs:
   build-and-upload:
@@ -31,36 +32,17 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-      - name: Zip build output
-        run: cd ${{ env.BUILD_DIR }} && zip -r ../site.zip .
-
-      - name: Keep artifact in GitHub
-        uses: actions/upload-artifact@v4
-        with:
-          name: torque-dashboard-build
-          path: torque-dashboard/site.zip
-          retention-days: 30
-
-      # DEBUG: remove after it works. Prints the claims AWS will check.
-      - name: Debug OIDC claims
+      - name: Zip build folder contents only
         run: |
-          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
-          PAYLOAD=$(echo "$TOKEN" | cut -d. -f2)
-          # pad base64url before decoding
-          while [ $(( ${#PAYLOAD} % 4 )) -ne 0 ]; do PAYLOAD="${PAYLOAD}="; done
-          echo "$PAYLOAD" | tr '_-' '/+' | base64 -d | jq '{sub, aud, iss, repository, ref}'
+          cd ${{ env.BUILD_DIR }}
+          zip -r ../${{ env.BUILD_ID }}.zip .
+          cd ..
+          unzip -l ${{ env.BUILD_ID }}.zip | head -20
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::867517434601:role/GithubOidcRole
           aws-region: ap-south-2
 
-      - name: Who am I
-        run: aws sts get-caller-identity
-
       - name: Upload to S3
-        run: |
-          aws s3 cp site.zip s3://${{ env.BUCKET }}/torque-dashboard/${{ github.sha }}/site.zip
-          aws s3 cp site.zip s3://${{ env.BUCKET }}/torque-dashboard/latest/site.zip
+        run: aws s3 cp ${{ env.BUILD_ID }}.zip s3://${{ env.BUCKET }}/torque-dashboard/${{ env.BUILD_ID }}.zip
